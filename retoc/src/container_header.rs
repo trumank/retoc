@@ -22,6 +22,10 @@ pub struct FIoContainerHeader {
     pub version: EIoContainerHeaderVersion,
     pub container_id: FIoContainerId,
     packages: StoreEntries,
+    // Size in bytes of one element of the per-package shader map hash arrays in the store entries.
+    // Stock UE writes FSHAHash (20 bytes); some UE 5.7+/custom builds write 8-byte hashes (detected from the layout).
+    #[serde(default = "default_shader_map_hash_size")]
+    shader_map_hash_size: usize,
     optional_segment_package_ids: Vec<FPackageId>,
     optional_segment_store_entries: Vec<u8>,
     redirect_name_map: FNameMap,
@@ -76,7 +80,9 @@ impl FIoContainerHeader {
             new.redirect_name_map = FNameMap::create_from_names(EMappedNameType::Container, names);
         }
 
-        new.packages = StoreEntries::deserialize(s, version)?;
+        let (packages, shader_map_hash_size) = StoreEntries::deserialize(s, version)?;
+        new.packages = packages;
+        new.shader_map_hash_size = shader_map_hash_size;
 
         if version > EIoContainerHeaderVersion::Initial {
             if version >= EIoContainerHeaderVersion::OptionalSegmentPackages {
@@ -144,7 +150,7 @@ impl FIoContainerHeader {
             s.ser(&name_hashes_buffer)?;
         }
 
-        self.packages.serialize(s, self.version)?;
+        self.packages.serialize(s, self.version, self.shader_map_hash_size)?;
 
         if self.version > EIoContainerHeaderVersion::Initial {
             if self.version >= EIoContainerHeaderVersion::OptionalSegmentPackages {
@@ -196,6 +202,7 @@ impl FIoContainerHeader {
             version,
             container_id,
             packages: StoreEntries::default(),
+            shader_map_hash_size: SHADER_MAP_HASH_SIZE_SHA,
             optional_segment_package_ids: vec![],
             optional_segment_store_entries: vec![],
             redirect_name_map: FNameMap::default(),
@@ -404,6 +411,39 @@ impl Writeable for LegacyContainerHeaderPackageRedirect {
     }
 }
 
+/// Stock element size of the store entry shader map hash arrays (FSHAHash)
+const SHADER_MAP_HASH_SIZE_SHA: usize = 20;
+/// Element size seen in some UE 5.7+/custom engine builds (e.g. Far Far West, "CanyonEngine" UE 5.8): 8-byte hashes
+const SHADER_MAP_HASH_SIZE_U64: usize = 8;
+fn default_shader_map_hash_size() -> usize {
+    SHADER_MAP_HASH_SIZE_SHA
+}
+
+/// Works out the element size of the shader map hash arrays from the store entries buffer layout:
+/// the buffer is the fixed-size entries followed by the imported package and shader map hash arrays,
+/// written back to back. Falls back to the stock FSHAHash size when the layout does not settle it.
+fn detect_shader_map_hash_size(entries: &[FFilePackageStoreEntry], buffer_len: usize, entry_size: usize, version: EIoContainerHeaderVersion) -> usize {
+    if version <= EIoContainerHeaderVersion::Initial {
+        return SHADER_MAP_HASH_SIZE_SHA;
+    }
+    let total_shader_hashes: usize = entries.iter().map(|e| e.shader_map_hashes.array_num as usize).sum();
+    if total_shader_hashes == 0 {
+        return SHADER_MAP_HASH_SIZE_SHA;
+    }
+    let total_imports: usize = entries.iter().map(|e| e.imported_packages.array_num as usize).sum();
+    let array_bytes = match buffer_len.checked_sub(entries.len() * entry_size + total_imports * 8) {
+        Some(n) => n,
+        None => return SHADER_MAP_HASH_SIZE_SHA,
+    };
+    if array_bytes == total_shader_hashes * SHADER_MAP_HASH_SIZE_SHA {
+        SHADER_MAP_HASH_SIZE_SHA
+    } else if array_bytes == total_shader_hashes * SHADER_MAP_HASH_SIZE_U64 {
+        SHADER_MAP_HASH_SIZE_U64
+    } else {
+        SHADER_MAP_HASH_SIZE_SHA
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoreEntry {
     // version == EIoContainerHeaderVersion::NoExportInfo
@@ -425,7 +465,7 @@ impl StoreEntries {
         self.0.get(&package_id).cloned()
     }
     #[instrument(skip_all, name = "StoreEntries")]
-    fn deserialize<S: Read>(s: &mut S, version: EIoContainerHeaderVersion) -> Result<Self> {
+    fn deserialize<S: Read>(s: &mut S, version: EIoContainerHeaderVersion) -> Result<(Self, usize)> {
         let package_ids: Vec<FPackageId> = s.de()?;
 
         let buffer: Vec<u8> = s.de()?;
@@ -443,6 +483,7 @@ impl StoreEntries {
         };
 
         let entries = read_array(package_ids.len(), &mut cur, |s| FFilePackageStoreEntry::deserialize(s, version))?;
+        let shader_map_hash_size = detect_shader_map_hash_size(&entries, cur.get_ref().len(), entry_size, version);
 
         let entries = entries
             .into_iter()
@@ -474,7 +515,16 @@ impl StoreEntries {
                     new.shader_map_hashes = if num != 0 {
                         let offset = offset + member_offset + entry.shader_map_hashes.offset_to_data_from_this as usize + 8; // offset_of(FFilePackageStoreEntry::shader_map_hashes)
                         cur.seek(SeekFrom::Start(offset as u64))?;
-                        cur.de_ctx(num)?
+                        if shader_map_hash_size == SHADER_MAP_HASH_SIZE_SHA {
+                            cur.de_ctx(num)?
+                        } else {
+                            // short hashes: keep the bytes, zero-padded to FSHAHash
+                            read_array(num, &mut cur, |s| {
+                                let mut hash = [0u8; 20];
+                                s.read_exact(&mut hash[..shader_map_hash_size])?;
+                                Ok(FSHAHash(hash))
+                            })?
+                        }
                     } else {
                         vec![]
                     };
@@ -484,10 +534,10 @@ impl StoreEntries {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Self(BTreeMap::from_iter(package_ids.into_iter().zip(entries.into_iter()))))
+        Ok((Self(BTreeMap::from_iter(package_ids.into_iter().zip(entries.into_iter()))), shader_map_hash_size))
     }
     #[instrument(skip_all, name = "StoreEntries")]
-    fn serialize<S: Write>(&self, s: &mut S, version: EIoContainerHeaderVersion) -> Result<()> {
+    fn serialize<S: Write>(&self, s: &mut S, version: EIoContainerHeaderVersion, shader_map_hash_size: usize) -> Result<()> {
         s.ser(&(self.0.len() as u32))?;
         for package_id in self.0.keys() {
             s.ser(package_id)?;
@@ -536,7 +586,13 @@ impl StoreEntries {
                 let offset = cur.position() as usize - entry_offset - member_offset - 8;
                 ser_entry.shader_map_hashes.offset_to_data_from_this = offset as u32;
                 ser_entry.shader_map_hashes.array_num = entry.shader_map_hashes.len() as u32;
-                cur.ser_no_length(&entry.shader_map_hashes)?;
+                if shader_map_hash_size == SHADER_MAP_HASH_SIZE_SHA {
+                    cur.ser_no_length(&entry.shader_map_hashes)?;
+                } else {
+                    for hash in &entry.shader_map_hashes {
+                        cur.write_all(&hash.0[..shader_map_hash_size])?;
+                    }
+                }
             }
 
             // advance array_offset
@@ -709,6 +765,24 @@ mod test {
     fn test_container_header_issue18() -> Result<()> {
         let data = fs::read("tests/issues/issue18/header.bin")?;
         test_rw_container_header(&data, Some(EIoContainerHeaderVersion::PreInitial))?;
+        Ok(())
+    }
+
+    /// 8-byte shader map hashes (Far Far West, UE 5.8 custom build). Game data is not in the repo:
+    /// set RETOC_FFW_HEADERS to a folder of raw ContainerHeader chunks (*.bin) to run it.
+    #[test]
+    fn test_container_header_short_shader_map_hashes() -> Result<()> {
+        let Ok(dir) = std::env::var("RETOC_FFW_HEADERS") else { return Ok(()) };
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "bin") {
+                let data = fs::read(&path)?;
+                let header = FIoContainerHeader::deserialize(&mut Cursor::new(&data), None).with_context(|| format!("{path:?}"))?;
+                assert!(header.packages.0.len() > 0 || data.len() < 64, "{path:?}");
+                test_rw_container_header(&data, None).with_context(|| format!("{path:?}"))?;
+                println!("{path:?}: {} packages, shader map hash size {}", header.packages.0.len(), header.shader_map_hash_size);
+            }
+        }
         Ok(())
     }
 
