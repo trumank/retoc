@@ -83,8 +83,14 @@ struct ActionUnpack {
     utoc: PathBuf,
     #[arg(index = 2)]
     output: PathBuf,
+    /// Only unpack files whose path contains any of these strings
+    #[arg(short, long)]
+    filter: Vec<String>,
     #[arg(short, long, default_value = "false")]
     verbose: bool,
+    /// Overwrite output folder if it exists instead of erroring
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -506,18 +512,31 @@ fn action_verify(args: ActionVerify, config: Arc<Config>) -> Result<()> {
 }
 
 fn action_unpack(args: ActionUnpack, config: Arc<Config>) -> Result<()> {
+    if !args.force && output_exists_with_files(&args.output) {
+        bail!(
+            "output folder {} already exists and is not empty; use --force to overwrite",
+            args.output.to_string_lossy()
+        );
+    }
     let mut stream = BufReader::new(fs::File::open(&args.utoc)?);
     let ucas = &args.utoc.with_extension("ucas");
 
     let toc: Toc = stream.de_ctx(config)?;
 
     let output = args.output;
+    let unpacked = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
 
     // TODO extract entries not found in directory index
     // TODO output chunk id manifest
     toc.file_map.keys().par_bridge().try_for_each_init(
         || BufReader::new(fs::File::open(ucas).unwrap()),
         |ucas, file_name| -> Result<()> {
+            if !unpack_matches_filter(file_name, &args.filter) {
+                skipped.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            unpacked.fetch_add(1, Ordering::SeqCst);
             if args.verbose {
                 println!("{file_name}");
             }
@@ -527,13 +546,40 @@ fn action_unpack(args: ActionUnpack, config: Arc<Config>) -> Result<()> {
             let dir = path.parent().unwrap();
             fs::create_dir_all(dir)?;
             fs::write(path, &data)?;
+
             Ok(())
         },
     )?;
 
-    println!("unpacked {} files to {}", toc.file_map.len(), output.to_string_lossy());
+    let skipped_count = skipped.load(Ordering::SeqCst);
+    if skipped_count > 0 {
+        println!(
+            "unpacked {} of {} files to {} ({} skipped)",
+            unpacked.load(Ordering::SeqCst),
+            toc.file_map.len(),
+            output.to_string_lossy(),
+            skipped_count
+        );
+    } else {
+        println!(
+            "unpacked {} files to {}",
+            toc.file_map.len(),
+            output.to_string_lossy()
+        );
+    }
 
     Ok(())
+}
+
+fn output_exists_with_files(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut rd) => rd.next().map(|e| e.is_ok()).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+fn unpack_matches_filter(file_name: &str, filters: &[String]) -> bool {
+    filters.is_empty() || filters.iter().any(|f| file_name.contains(f))
 }
 
 mod raw {
@@ -1112,4 +1158,37 @@ fn action_asset_registry(args: ActionAssetRegistry, _config: Arc<Config>) -> Res
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpack_matches_filter;
+
+    #[test]
+    fn filter_empty_matches_everything() {
+        assert!(unpack_matches_filter("BP_Table_Lamp.uasset", &[]));
+        assert!(unpack_matches_filter("Content/Paks/Pakchunk0/BP_X.uasset", &[]));
+    }
+
+    #[test]
+    fn filter_matches_substring() {
+        let filters = vec!["BP_Table_Lamp".to_string()];
+        assert!(unpack_matches_filter("BP_Table_Lamp.uasset", &filters));
+        assert!(!unpack_matches_filter("Randy.uasset", &filters));
+    }
+
+    #[test]
+    fn filter_multiple_or_semantics() {
+        let filters = vec!["Randy".to_string(), "BP_Table_Lamp".to_string()];
+        assert!(unpack_matches_filter("BP_Table_Lamp.uasset", &filters));
+        assert!(unpack_matches_filter("Randy.uasset", &filters));
+        assert!(!unpack_matches_filter("T_Quinn_01_D.uasset", &filters));
+    }
+
+    #[test]
+    fn filter_matches_directory_component() {
+        let filters = vec!["Paks".to_string()];
+        assert!(unpack_matches_filter("Content/Paks/Pakchunk0/BP_X.uasset", &filters));
+        assert!(!unpack_matches_filter("Content/Maps/SM_Cube.ubulk", &filters));
+    }
 }
