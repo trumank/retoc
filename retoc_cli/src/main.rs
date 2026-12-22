@@ -88,6 +88,9 @@ struct ActionUnpack {
     filter: Vec<String>,
     #[arg(short, long, default_value = "false")]
     verbose: bool,
+    /// Overwrite output folder if it exists instead of erroring
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -509,6 +512,12 @@ fn action_verify(args: ActionVerify, config: Arc<Config>) -> Result<()> {
 }
 
 fn action_unpack(args: ActionUnpack, config: Arc<Config>) -> Result<()> {
+    if !args.force && output_exists_with_files(&args.output) {
+        bail!(
+            "output folder {} already exists and is not empty; use --force to overwrite",
+            args.output.to_string_lossy()
+        );
+    }
     let mut stream = BufReader::new(fs::File::open(&args.utoc)?);
     let ucas = &args.utoc.with_extension("ucas");
 
@@ -560,6 +569,13 @@ fn action_unpack(args: ActionUnpack, config: Arc<Config>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn output_exists_with_files(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut rd) => rd.next().map(|e| e.is_ok()).unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 fn unpack_matches_filter(file_name: &str, filters: &[String]) -> bool {
